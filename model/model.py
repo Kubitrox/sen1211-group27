@@ -43,9 +43,29 @@ from model.agents import Municipality, ResidentGroup  # The agents are defined i
 # in metres. The fractions must add up to 1. These values are teaching assumptions,
 # not data. Change profiles in the notebook's parameter cell. The notebook passes
 # these profiles to the model, replacing the defaults below.
+#
+# Group 27 adds three optional keys per profile:
+#   broadcast_reach  Probability that one broadcast reaches a group (R5). Assumed values
+#                    (lower for elderly); see LITERATURE.md for why no source gives them.
+#   compliance       Probability that a reached group acts on the broadcast (proposed PADM
+#                    rule, Lindell & Perry 2012). 1.0 = the agreed rule R5.
+#   priority_weight  Weight of this profile when the municipality chooses sites (M2;
+#                    proposed, Dargin & Mostafavi 2020). 1.0 = the agreed rule M2.
 DEFAULT_PROFILES = {
-    "elderly": {"fraction": 0.25, "walking_distance_m": 300},
-    "other": {"fraction": 0.75, "walking_distance_m": 1000},
+    "elderly": {
+        "fraction": 0.25,
+        "walking_distance_m": 300,
+        "broadcast_reach": 0.25,
+        "compliance": 1.0,
+        "priority_weight": 1.0,
+    },
+    "other": {
+        "fraction": 0.75,
+        "walking_distance_m": 1000,
+        "broadcast_reach": 0.5,
+        "compliance": 1.0,
+        "priority_weight": 1.0,
+    },
 }
 
 # =========================================================================================
@@ -74,6 +94,19 @@ class WaterAccessModel(Model):
         collect_group_data=False,
         profiles=DEFAULT_PROFILES,
         water_need_litres_per_person_per_day=15,
+        # Group 27: the municipality's budget (Formalization ABM.xlsx, Municipality rows).
+        # total_budget = 0 is the reference run and reproduces the base model exactly.
+        total_budget=0,
+        information_share=0.5,
+        cost_per_point=1,
+        cost_per_broadcast_day=0.4,
+        min_site_supply_fraction=0.5,
+        setup_delay_days=1,
+        notice_radius_m=150,
+        # Group 27, proposed urgency rule (Esmalian, Dong & Mostafavi 2021). The default
+        # p_base = 1 switches it off. A lower value needs tolerance_curve.
+        urgency_base_probability=1.0,
+        tolerance_curve=None,
         rng=None,
     ):
         """Store the parameters, load the water network and create the resident groups."""
@@ -117,6 +150,22 @@ class WaterAccessModel(Model):
         # This sets emergency water need in litres per person per day. Groups read it
         # through self.model.water_need_litres_per_person_per_day.
         self.water_need_litres_per_person_per_day = water_need_litres_per_person_per_day
+
+        # ---------------------------------------------------------------------------------
+        # Group 27: municipality and broadcast parameters (settable)
+        # ---------------------------------------------------------------------------------
+
+        self.total_budget = total_budget  # B: fixed emergency budget, in budget units.
+        self.information_share = information_share  # alpha: share of B spent on broadcasts.
+        self.cost_per_point = cost_per_point  # c_point: cost of one new point.
+        self.cost_per_broadcast_day = cost_per_broadcast_day  # c_day: cost of one broadcast day.
+        # M2 only opens points at junctions receiving at least this supply fraction.
+        self.min_site_supply_fraction = min_site_supply_fraction
+        self.setup_delay_days = setup_delay_days  # Days between the decision and the opening.
+        self.notice_radius_m = notice_radius_m  # R7: groups this close notice a new point.
+        self.urgency_base_probability = urgency_base_probability  # p_base of p_act.
+        # (day, share still tolerating) pairs from Esmalian et al. (2021); None if unused.
+        self.tolerance_curve = tolerance_curve
 
         # ---------------------------------------------------------------------------------
         # Attributes of the model (derived or fixed)
@@ -166,17 +215,30 @@ class WaterAccessModel(Model):
         # SET-UP 5: The model links the groups in an assumed social network.
         model_functions.link_social_network(self)
 
-        # SET-UP 6: The model creates one municipality, the second agent type.
-        Municipality(self)  # Mesa: Creating the agent adds it to the model.
-        # Mesa: This set contains all municipalities, just as self.groups contains all groups.
-        self.municipalities = self.agents_by_type[Municipality]
-
-        # SET-UP 7: The model prepares the water-point and result data.
+        # SET-UP 6: The model prepares the water-point and result data.
         # These dictionaries use the junction of each point as the key.
         self.available_water_litres = {}  # This stores the litres each point can supply in a step.
         self.remaining_water_litres = {}  # This tracks the litres left as groups collect water.
         # This stores the litres requested at each point per step.
         self.requested_water_litres = {}
+        # Group 27: "initial" for the base model's points, "new" for the municipality's.
+        self.point_origin = {point: "initial" for point in self.infrastructure.water_points}
+        # Group 27: arrays for distance calculations and the KPI starting values.
+        model_functions.prepare_spatial_data(self)
+        model_functions.initialise_kpis(self)
+
+        # SET-UP 7 (Group 27, S5-S7): The municipality splits its budget (M1) and plans
+        # the sites of the new points (M2) when it is created. With setup_delay_days = 0
+        # the points open now; otherwise they open on that day in step(). Then the day-0
+        # broadcast is sent (M4, M5, R5). With total_budget = 0 nothing happens and no
+        # random numbers are drawn, so the run equals the base model.
+        self.municipality = Municipality(self)  # Mesa: Creating the agent adds it to the model.
+        # Mesa: This set contains all municipalities, just as self.groups contains all groups.
+        self.municipalities = self.agents_by_type[Municipality]
+        if self.setup_delay_days == 0:
+            self.municipality.open_planned_points()
+        self.municipality.broadcast()
+        model_functions.update_coverage_kpis(self)
         # This is the percentage of total need met at home or at a point.
         self.water_need_met_percent = 0.0
         # This is the percentage of groups without a known water point.
@@ -216,6 +278,15 @@ class WaterAccessModel(Model):
         # the first group to collect water changes at random between steps.
         self.groups.shuffle_do("collect_water")
 
+        # Group 27 (Step order tab, steps 5-8): once a day, after collection,
+        # 5. groups update their count of days short (urgency input);
+        # 6. on day setup_delay_days the municipality opens its planned points (M3, R7);
+        # 7-8. it finds the working points and broadcasts them (M4, M5, R5).
+        # These run before learning from contacts, as in the Step order tab.
+        if self.elapsed_days.is_integer():
+            self.groups.do("update_days_short")  # Mesa: The rule runs once for every group.
+            self.municipalities.do("act_daily")
+
         # 4. Once a day, the groups learn from their contacts.
         # After each full day, elapsed_days is a whole number, such as 1.0 or 2.0.
         # The call is_integer() then returns True.
@@ -232,6 +303,10 @@ class WaterAccessModel(Model):
         self.groups_without_point_percent = model_functions.calculate_groups_without_point_percent(
             self
         )
+        # Group 27 (step 10): add this step to the research-question KPIs (U, M_p, G,
+        # crowding, water per information channel) and record point coverage.
+        model_functions.accumulate_water_kpis(self)
+        model_functions.update_coverage_kpis(self)
 
         # 6. The municipality observes the city. Each agent type has its own call here.
         self.municipalities.do("observe_city")  # Mesa: The rule runs once for every municipality.
@@ -249,6 +324,6 @@ class WaterAccessModel(Model):
         if self.steps >= self.number_of_steps:
             self.running = False
 
-    def open_water_point(self, junction_name):
+    def open_water_point(self, junction_name, origin="new"):
         """Add a public water point during a run using model_functions.py."""
-        model_functions.open_water_point(self, junction_name)
+        model_functions.open_water_point(self, junction_name, origin)

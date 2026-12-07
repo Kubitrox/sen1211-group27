@@ -25,6 +25,20 @@ import networkx as nx  # NetworkX finds the connected parts of the network.
 import wntr  # WNTR runs EPANET from Python.
 from wntr.network import LinkStatus  # LinkStatus names the Open and Closed states of a link.
 
+# Group 27 change: EPANET writes a scratch hydraulics file to the TMP folder and names it
+# with Windows' _tempnam ("en1", "en2", ...). Processes running in parallel can pick the same
+# name, and one then fails with EPANET error 307 ("cannot read hydraulics file").
+# The EPANET DLL has its own C runtime, which copies the environment once, when the DLL
+# first loads. So each process gets its own TMP folder here, before EPANET is first loaded.
+# The folder is removed when Python exits.
+if os.name == "nt":
+    import atexit
+    import shutil
+
+    _PROCESS_TEMP_DIR = tempfile.mkdtemp(prefix=f"sen1211_epanet_{os.getpid()}_")
+    os.environ["TMP"] = os.environ["TEMP"] = _PROCESS_TEMP_DIR
+    atexit.register(shutil.rmtree, _PROCESS_TEMP_DIR, ignore_errors=True)
+
 
 def set_hydraulic_options(water_network):
     """Set the EPANET options for a pressure-dependent calculation at one moment."""
@@ -93,8 +107,11 @@ def calculate_supply_fractions(
 
         # EPANET writes solver files to a temporary folder. Python removes the folder
         # afterwards, even if the calculation fails.
+        # Group 27 change: on Windows the report file can still be locked (by EPANET or a
+        # virus scanner) when Python deletes the folder, which crashed parallel runs with
+        # PermissionError. ignore_cleanup_errors=True leaves such a folder behind instead.
         with tempfile.TemporaryDirectory(
-            prefix="sen1211_", dir=os.environ.get("SEN1211_TEMP_DIR")
+            prefix="sen1211_", dir=os.environ.get("SEN1211_TEMP_DIR"), ignore_cleanup_errors=True
         ) as solver_directory:
             with warnings.catch_warnings():  # This hides the warning about unused pump curves.
                 warnings.filterwarnings("ignore", message="Not all curves were used.*")

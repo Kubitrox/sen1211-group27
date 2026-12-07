@@ -24,7 +24,7 @@ found. Section 2 divides the verification work.
 | R6 contacts | base rule, source "contact" | same | Identical. |
 | Water per channel | `collection_source` fixed at collection time, summed in `accumulate_water_kpis` | added to the dict directly in `collect_water` | Same totals. Both avoid relabelling by R5/R7 after collection. |
 | U, M_p, G | volume-weighted running totals; G = M_other − M_elderly; NaN without these profile names | same | Identical definitions. |
-| Turned-away / unused water | per step, `max(0, requested − supplied)` and `remaining` | same | Identical. |
+| Turned-away / unused water | per step, `requested − supplied` (no clamp) and `remaining` | same, but clamped with `max(0, …)` | Same up to rounding noise (A can show −1e-9). |
 | Residents without a working point | KD-tree distance ≤ walking distance | working ∩ `reachable_point_distances_m` | Equivalent, because the reachable dict holds exactly the points within walking distance, new points included. |
 | M2 core | greedy maximal covering of uncovered residents, uncovered = no working point within walking distance | same | Same idea. See the differences below. |
 

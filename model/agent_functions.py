@@ -293,7 +293,7 @@ def open_planned_points(municipality):
     """M3: open every planned point. Each opening reruns EPANET.
 
     A new point supplies water from the next step. Groups living within notice_radius_m
-    of it may switch to it (R7, inside model.open_water_point).
+    of it may switch to it (R7, run here for every group after each opening).
     """
     model = municipality.model
     for junction_name in municipality.planned_sites:
